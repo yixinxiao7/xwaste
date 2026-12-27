@@ -9,6 +9,8 @@ import UIKit
 struct XWasteApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #elseif os(macOS)
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     #endif
 
     @StateObject private var persistence = LaunchSupport.makePersistenceController()
@@ -56,6 +58,15 @@ struct RootTabView: View {
         // all stay visible and operable.
         .frame(minWidth: 480, idealWidth: 480, minHeight: 520, idealHeight: 720)
         #endif
+        // Outside `.id`, so switching households does not discard the alert.
+        .alert("Sharing Problem", isPresented: .init(
+            get: { persistence.joinError != nil },
+            set: { if !$0 { persistence.joinError = nil } }
+        )) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(persistence.joinError ?? "")
+        }
     }
 }
 
@@ -80,9 +91,26 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    /// An invitation that launches a terminated app arrives here, not in the
+    /// callback below. No window is created: SwiftUI owns it.
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        if let metadata = connectionOptions.cloudKitShareMetadata {
+            PersistenceController.shared.acceptShareInvitation(metadata)
+        }
+    }
+
     func windowScene(_ windowScene: UIWindowScene,
                      userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata) {
         PersistenceController.shared.acceptShareInvitation(cloudKitShareMetadata)
+    }
+}
+#elseif os(macOS)
+/// The Mac has no scene delegate; the invitation arrives on the app delegate.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func application(_ application: NSApplication,
+                     userDidAcceptCloudKitShareWith metadata: CKShare.Metadata) {
+        PersistenceController.shared.acceptShareInvitation(metadata)
     }
 }
 #endif

@@ -13,6 +13,7 @@ final class PersistenceController: ObservableObject {
     static let cloudKitContainerIdentifier = "iCloud.com.yixinxiao.nomorewaste"
     private static let activeHouseholdIDKey = "activeHouseholdID"
     private static let autoCreatedKey = "activeHouseholdWasAutoCreated"
+    private static let pendingShareJoinKey = "pendingShareJoin"
 
     let container: NSPersistentCloudKitContainer
     private let inMemory: Bool
@@ -105,6 +106,11 @@ final class PersistenceController: ObservableObject {
         // once the next import lands.
         adoptSyncedHouseholdIfPresent()
         observeForAdoption()
+        // An invitation accepted before the app was quit, whose household had
+        // not been imported yet.
+        if !inMemory, UserDefaults.standard.bool(forKey: Self.pendingShareJoinKey) {
+            activateSharedHouseholdWhenAvailable()
+        }
     }
 
     /// In-memory variant for SwiftUI previews, seeded with a few items.
@@ -150,6 +156,10 @@ final class PersistenceController: ObservableObject {
 
     /// Back to the personal (private-store) household after leaving a shared one.
     func activatePersonalHousehold() {
+        // A join still waiting for its import must not pull the user back in.
+        stopObservingForSharedHousehold()
+        persistPendingShareJoin(false)
+
         let request = Household.fetchRequest()
         request.sortDescriptors = [NSSortDescriptor(key: "createdAt", ascending: true)]
         let households = (try? container.viewContext.fetch(request)) ?? []
@@ -160,17 +170,25 @@ final class PersistenceController: ObservableObject {
 
     // MARK: - Invitation acceptance
 
+    /// Why the last invitation could not be accepted; cleared by the alert.
+    @Published var joinError: String?
+
     private var remoteChangeObserver: (any NSObjectProtocol)?
 
-    /// Called from the scene delegate when the user opens an invitation.
+    /// Called from the app and scene delegates when the user opens an invitation.
     func acceptShareInvitation(_ metadata: CKShare.Metadata) {
         guard let sharedStore = sharedPersistentStore else { return }
         container.acceptShareInvitations(from: [metadata], into: sharedStore) { _, error in
             if let error {
                 print("Share acceptance failed: \(error)")
+                let message = "Could not join the household: \(error.localizedDescription)"
+                Task { @MainActor in
+                    PersistenceController.shared.joinError = message
+                }
                 return
             }
             Task { @MainActor in
+                PersistenceController.shared.persistPendingShareJoin(true)
                 PersistenceController.shared.activateSharedHouseholdWhenAvailable()
             }
         }
@@ -183,16 +201,29 @@ final class PersistenceController: ObservableObject {
         guard !activateSharedHouseholdIfPresent(), remoteChangeObserver == nil else { return }
         remoteChangeObserver = NotificationCenter.default.addObserver(
             forName: .NSPersistentStoreRemoteChange, object: nil, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            // Never `.shared` here: this is also set up from inside `init`.
+            let controller = self
             Task { @MainActor in
-                let controller = PersistenceController.shared
-                if controller.activateSharedHouseholdIfPresent(),
-                   let observer = controller.remoteChangeObserver {
-                    NotificationCenter.default.removeObserver(observer)
-                    controller.remoteChangeObserver = nil
+                if controller?.activateSharedHouseholdIfPresent() == true {
+                    controller?.stopObservingForSharedHousehold()
                 }
             }
         }
+    }
+
+    private func stopObservingForSharedHousehold() {
+        if let remoteChangeObserver {
+            NotificationCenter.default.removeObserver(remoteChangeObserver)
+            self.remoteChangeObserver = nil
+        }
+    }
+
+    /// The wait for the shared household has to survive a quit: the persisted
+    /// personal household would otherwise win every later launch.
+    private func persistPendingShareJoin(_ pending: Bool) {
+        guard !inMemory else { return }
+        UserDefaults.standard.set(pending, forKey: Self.pendingShareJoinKey)
     }
 
     @discardableResult
@@ -204,6 +235,7 @@ final class PersistenceController: ObservableObject {
             return false
         }
         activate(shared)
+        persistPendingShareJoin(false)
         return true
     }
 
