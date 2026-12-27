@@ -102,6 +102,7 @@ final class PersistenceController: ObservableObject {
             activeHouseholdWasAutoCreated = true
         }
         activeHousehold = resolveActiveHousehold()
+        observeForDeletion()
         // A previously-provisional choice may be resolvable already, or only
         // once the next import lands.
         adoptSyncedHouseholdIfPresent()
@@ -146,6 +147,7 @@ final class PersistenceController: ObservableObject {
     private(set) var activeHouseholdWasAutoCreated = false
 
     private var householdAdoptionObserver: (any NSObjectProtocol)?
+    private var householdDeletionObserver: (any NSObjectProtocol)?
 
     func activate(_ household: Household) {
         activeHousehold = household
@@ -165,7 +167,17 @@ final class PersistenceController: ObservableObject {
         let households = (try? container.viewContext.fetch(request)) ?? []
         if let personal = households.first(where: { $0.objectID.persistentStore !== sharedPersistentStore }) {
             activate(personal)
+            return
         }
+        // Adoption can delete an invitee's empty provisional household, leaving
+        // nothing to go back to. Not provisional: that could re-adopt the
+        // household just left, which lingers in the local mirror.
+        let household = makeHousehold()
+        if let privatePersistentStore {
+            container.viewContext.assign(household, to: privatePersistentStore)
+        }
+        try? container.viewContext.save()
+        activate(household)
     }
 
     // MARK: - Invitation acceptance
@@ -245,6 +257,9 @@ final class PersistenceController: ObservableObject {
     /// actually owns the items sits unreferenced in the same store.
     @discardableResult
     func adoptSyncedHouseholdIfPresent() -> Bool {
+        // The same import can deliver another household and remove ours, and
+        // the two observers run in no guaranteed order.
+        restoreActiveHouseholdIfDeleted()
         guard activeHouseholdWasAutoCreated, let current = activeHousehold else { return false }
         let context = container.viewContext
         let request = Household.fetchRequest()
@@ -255,7 +270,7 @@ final class PersistenceController: ObservableObject {
         // Only abandon our own household if nothing was added to it in the
         // meantime; a user who added items before the first import finished
         // keeps them rather than having them stranded.
-        guard itemCount(for: current, in: context) == 0 else { return false }
+        guard isEmpty(current, in: context) else { return false }
 
         activate(adopted)
         context.delete(current)
@@ -264,10 +279,49 @@ final class PersistenceController: ObservableObject {
         return true
     }
 
-    private func itemCount(for household: Household, in context: NSManagedObjectContext) -> Int {
-        let request = GroceryItem.fetchRequest()
-        request.predicate = NSPredicate(format: "household == %@", household)
-        return (try? context.count(for: request)) ?? 0
+    /// Deleting a household cascades to everything in it, so any content at
+    /// all keeps it. A failed count reads as content.
+    private func isEmpty(_ household: Household, in context: NSManagedObjectContext) -> Bool {
+        let predicate = NSPredicate(format: "household == %@", household)
+        let items = GroceryItem.fetchRequest()
+        items.predicate = predicate
+        let recipes = Recipe.fetchRequest()
+        recipes.predicate = predicate
+        return (try? context.count(for: items)) == 0 && (try? context.count(for: recipes)) == 0
+    }
+
+    // MARK: - Losing the active household
+
+    /// The owner stopping sharing, or iCloud data being purged on sign-out,
+    /// removes the active household while the app is running. Without this,
+    /// views and adds keep acting on a dead object until relaunch.
+    @discardableResult
+    func restoreActiveHouseholdIfDeleted() -> Bool {
+        guard let current = activeHousehold else { return false }
+        if current.managedObjectContext != nil && !current.isDeleted {
+            // An import can remove the row before the view context hears of it.
+            let request = Household.fetchRequest()
+            request.predicate = NSPredicate(format: "SELF == %@", current)
+            // A fetch error is not evidence of deletion.
+            guard (try? container.viewContext.count(for: request)) == 0 else { return false }
+        }
+        // Resolution only ever sets this, so clear it first. It stays set if a
+        // household has to be created, so a later import can replace it.
+        activeHouseholdWasAutoCreated = false
+        persistAutoCreatedFlag()
+        activeHousehold = resolveActiveHousehold()
+        observeForAdoption()
+        return true
+    }
+
+    private func observeForDeletion() {
+        guard !inMemory else { return }
+        householdDeletionObserver = NotificationCenter.default.addObserver(
+            forName: .NSPersistentStoreRemoteChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            let controller = self
+            Task { @MainActor in controller?.restoreActiveHouseholdIfDeleted() }
+        }
     }
 
     private func observeForAdoption() {
@@ -296,7 +350,8 @@ final class PersistenceController: ObservableObject {
         request.sortDescriptors = [NSSortDescriptor(key: "createdAt", ascending: true)]
         let households = (try? context.fetch(request)) ?? []
 
-        if let persistedID = UserDefaults.standard.string(forKey: Self.activeHouseholdIDKey),
+        if !inMemory,
+           let persistedID = UserDefaults.standard.string(forKey: Self.activeHouseholdIDKey),
            let persisted = households.first(where: { $0.id?.uuidString == persistedID }) {
             return persisted
         }
@@ -310,13 +365,20 @@ final class PersistenceController: ObservableObject {
             return personal
         }
 
-        let household = Household(context: context)
-        household.id = UUID()
-        household.createdAt = Date()
+        // No explicit store needed: Core Data files new objects in the first
+        // store that can hold them, and the private one is loaded first.
+        let household = makeHousehold()
         try? context.save()
         activeHouseholdWasAutoCreated = true
         persistAutoCreatedFlag()
         persistActiveHouseholdID(household)
+        return household
+    }
+
+    private func makeHousehold() -> Household {
+        let household = Household(context: container.viewContext)
+        household.id = UUID()
+        household.createdAt = Date()
         return household
     }
 
