@@ -45,10 +45,13 @@ struct RootTabView: View {
         let household = persistence.activeHousehold!
         TabView {
             NavigationStack { ShoppingListView(household: household) }
+                .joinErrorBanner(persistence)
                 .tabItem { Label("Shopping List", systemImage: "cart") }
             NavigationStack { HomeInventoryView(household: household) }
+                .joinErrorBanner(persistence)
                 .tabItem { Label("At Home", systemImage: "house") }
             NavigationStack { RecipesView(household: household) }
+                .joinErrorBanner(persistence)
                 .tabItem { Label("Recipes", systemImage: "book") }
         }
         // Joining or leaving a household swaps every fetch to the new scope.
@@ -58,14 +61,20 @@ struct RootTabView: View {
         // all stay visible and operable.
         .frame(minWidth: 480, idealWidth: 480, minHeight: 520, idealHeight: 720)
         #endif
-        // Outside `.id`, so switching households does not discard the alert.
-        .alert("Sharing Problem", isPresented: .init(
-            get: { persistence.joinError != nil },
-            set: { if !$0 { persistence.joinError = nil } }
-        )) {
-            Button("OK", role: .cancel) { }
-        } message: {
-            Text(persistence.joinError ?? "")
+    }
+}
+
+private extension View {
+    /// Not an alert: presenting one dismisses any open sheet and loses what was
+    /// typed there. Applied inside each tab so it never covers the tab bar, and
+    /// stacked below the content rather than inset, because an inset does not
+    /// reach into a `NavigationStack` and would hide the tab's undo banner.
+    func joinErrorBanner(_ persistence: PersistenceController) -> some View {
+        VStack(spacing: 0) {
+            self
+            if let message = persistence.joinError {
+                UndoBannerView(message: message) { persistence.joinError = nil }
+            }
         }
     }
 }
