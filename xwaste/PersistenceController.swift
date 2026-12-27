@@ -185,7 +185,7 @@ final class PersistenceController: ObservableObject {
 
     // MARK: - Invitation acceptance
 
-    /// Why the last invitation could not be accepted; cleared by the alert.
+    /// Why the last invitation could not be accepted; cleared when its banner is dismissed.
     @Published var joinError: String?
 
     private var remoteChangeObserver: (any NSObjectProtocol)?
