@@ -23,7 +23,7 @@ final class RecipesUITests: XCTestCase {
     }
 
     private func openRecipesTab(_ app: XCUIApplication) {
-        app.tabBars.buttons["Recipes"].firstMatch.tap()
+        app.tabButton("Recipes").tap()
     }
 
     // MARK: - 5.1 Tab and tiles
@@ -114,7 +114,7 @@ final class RecipesUITests: XCTestCase {
         app.buttons["Add Missing to Shopping List"].tap()
         XCTAssertTrue(app.staticTexts["Added Onion to the shopping list"].waitForExistence(timeout: Self.timeout))
 
-        app.tabBars.buttons["Shopping List"].firstMatch.tap()
+        app.tabButton("Shopping List").tap()
         let onionRow = app.cells.containing(.staticText, identifier: "Onion").firstMatch
         XCTAssertTrue(onionRow.waitForExistence(timeout: Self.timeout))
         XCTAssertTrue(onionRow.staticTexts["3"].exists, "the seeded Onion ×2 row is topped up to ×3")
@@ -125,7 +125,7 @@ final class RecipesUITests: XCTestCase {
         openRecipesTab(app)
         XCTAssertTrue(app.buttons["Add Missing to Shopping List"].waitForExistence(timeout: Self.timeout))
         app.buttons["Add Missing to Shopping List"].tap()
-        app.tabBars.buttons["Shopping List"].firstMatch.tap()
+        app.tabButton("Shopping List").tap()
         XCTAssertTrue(app.cells.containing(.staticText, identifier: "Onion").firstMatch.staticTexts["3"].exists)
     }
 
@@ -174,17 +174,17 @@ final class RecipesUITests: XCTestCase {
         app.buttons["Finish Cooking"].tap()
 
         XCTAssertTrue(app.staticTexts["Cooked Buttered Toast"].waitForExistence(timeout: Self.timeout))
-        app.tabBars.buttons["At Home"].firstMatch.tap()
+        app.tabButton("At Home").tap()
         XCTAssertFalse(app.staticTexts["Butter"].waitForExistence(timeout: 5))
 
         // The Recipes tab's NavigationStack still has "Buttered Toast" pushed.
-        app.tabBars.buttons["Recipes"].firstMatch.tap()
+        app.tabButton("Recipes").tap()
         XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: Self.timeout))
         app.buttons["Undo"].tap()
 
-        app.tabBars.buttons["At Home"].firstMatch.tap()
+        app.tabButton("At Home").tap()
         XCTAssertTrue(app.staticTexts["Butter"].waitForExistence(timeout: Self.timeout))
-        app.tabBars.buttons["Recipes"].firstMatch.tap()
+        app.tabButton("Recipes").tap()
         XCTAssertTrue(app.buttons["Start Cooking"].waitForExistence(timeout: Self.timeout))
         XCTAssertTrue(app.buttons["Start Cooking"].isEnabled, "status returns to can-make")
     }

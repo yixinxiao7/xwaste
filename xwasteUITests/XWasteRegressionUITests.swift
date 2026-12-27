@@ -30,7 +30,7 @@ final class XWasteRegressionUITests: XCTestCase {
     }
 
     private func openAtHomeTab(_ app: XCUIApplication) {
-        app.tabBars.buttons["At Home"].firstMatch.tap()
+        app.tabButton("At Home").tap()
     }
 
     // MARK: - Swipe actions still work
@@ -63,7 +63,7 @@ final class XWasteRegressionUITests: XCTestCase {
         moveBack.tap()
 
         XCTAssertFalse(app.staticTexts["Butter"].waitForExistence(timeout: 5))
-        app.tabBars.buttons["Shopping List"].firstMatch.tap()
+        app.tabButton("Shopping List").tap()
         XCTAssertTrue(app.staticTexts["Butter"].waitForExistence(timeout: Self.timeout))
     }
 
@@ -80,9 +80,16 @@ final class XWasteRegressionUITests: XCTestCase {
             XCTAssertTrue(app.buttons[action].waitForExistence(timeout: Self.timeout),
                           "the shopping-list context menu offers \(action)")
         }
-        // Dismiss without choosing anything; nothing should have changed.
-        app.tap()
-        XCTAssertTrue(app.staticTexts["Onion"].waitForExistence(timeout: Self.timeout))
+        // Dismiss without choosing anything; nothing should have changed. The
+        // tap goes near the bottom edge because `app.tap()` hits the screen
+        // centre, where a tall phone puts the menu's Delete button.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)).tap()
+        for action in ["Check Off", "Edit", "Delete"] {
+            XCTAssertTrue(app.buttons[action].waitForNonExistence(timeout: Self.timeout),
+                          "the context menu closed, taking \(action) with it")
+        }
+        XCTAssertTrue(row("Onion", in: app).exists, "the Onion row survived")
+        XCTAssertTrue(app.buttons["Check off Onion"].isHittable, "and is still unchecked")
     }
 
     func testInventoryContextMenuOffersMoveToShoppingList() {
