@@ -198,6 +198,38 @@ struct RecipeStoreTests {
         #expect(restored.categoryIsManual)
     }
 
+    @Test("Undo consume restores only what was there when stock dropped below the recipe's count")
+    func undoConsumeAfterShortageRestoresOnlyWhatWasConsumed() throws {
+        let onion = homeItem("Onion", 3)
+        let recipe = try #require(RecipeStore.create(
+            name: "Soup", summary: "", imageData: nil,
+            ingredients: [RecipeIngredientDraft(name: "Onion", quantity: 3)],
+            steps: [], household: household, context: context))
+        // Someone else uses some while the cooking session is open.
+        GroceryStore.setQuantity(onion, to: 1, context: context)
+
+        let undo = try #require(RecipeStore.consume(recipe, context: context))
+        #expect(find("Onion", .atHome) == nil)
+
+        #expect(RecipeStore.undoConsume(undo, context: context) == .reversed)
+        #expect(find("Onion", .atHome)?.quantity == 1)
+    }
+
+    @Test("Undo consume restores fully when the recipe used exactly all the stock")
+    func undoConsumeOfExactStockRestoresFully() throws {
+        _ = homeItem("Onion", 3)
+        let recipe = try #require(RecipeStore.create(
+            name: "Soup", summary: "", imageData: nil,
+            ingredients: [RecipeIngredientDraft(name: "Onion", quantity: 3)],
+            steps: [], household: household, context: context))
+
+        let undo = try #require(RecipeStore.consume(recipe, context: context))
+        #expect(find("Onion", .atHome) == nil)
+
+        #expect(RecipeStore.undoConsume(undo, context: context) == .reversed)
+        #expect(find("Onion", .atHome)?.quantity == 3)
+    }
+
     @Test("A row changed elsewhere since the cook is left as-is and reported")
     func undoConsumeReportsChangedElsewhere() throws {
         homeItem("Onion", 5)
