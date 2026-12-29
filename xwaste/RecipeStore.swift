@@ -49,6 +49,8 @@ struct CookLine {
     let normalizedName: String
     let category: GroceryCategory
     let categoryIsManual: Bool
+    /// What the cook actually took from the home row — less than the recipe's
+    /// count if stock had run short, so undo never restores more than was there.
     let delta: Int64
     let outcome: CookOutcome
 }
@@ -246,7 +248,8 @@ enum RecipeStore {
             let name = home.displayName
             let category = home.category
             let categoryIsManual = home.categoryIsManual
-            let delta = ingredient.quantity
+            // Stock can drop while the cooking session is open.
+            let delta = min(home.quantity, ingredient.quantity)
             let remaining = home.quantity - delta
             let outcome: CookOutcome = remaining <= 0 ? .removed : .reduced(expected: remaining)
 

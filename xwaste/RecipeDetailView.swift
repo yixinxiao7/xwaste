@@ -173,6 +173,8 @@ struct RecipeDetailView: View {
             cookBanner = CookBanner(
                 message: "\(changedElsewhere.joined(separator: ", ")) changed elsewhere and left as-is",
                 undo: nil)
+            // A fresh window, or the message could vanish almost at once.
+            scheduleCookBannerDismiss()
         }
     }
 
