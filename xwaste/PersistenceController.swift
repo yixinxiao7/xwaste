@@ -13,9 +13,11 @@ final class PersistenceController: ObservableObject {
     static let cloudKitContainerIdentifier = "iCloud.com.yixinxiao.nomorewaste"
     private static let activeHouseholdIDKey = "activeHouseholdID"
     private static let autoCreatedKey = "activeHouseholdWasAutoCreated"
+    private static let pendingShareJoinKey = "pendingShareJoin"
 
     let container: NSPersistentCloudKitContainer
     private let inMemory: Bool
+    private let defaults: UserDefaults
 
     /// The `.private`-scope store holding the personal household.
     private(set) var privatePersistentStore: NSPersistentStore?
@@ -38,8 +40,11 @@ final class PersistenceController: ObservableObject {
         return model
     }()
 
-    init(inMemory: Bool = false) {
+    /// `storeDirectory` and `defaults` are for tests: a directory gives both
+    /// stores, private and shared, as plain SQLite files with no CloudKit.
+    init(inMemory: Bool = false, storeDirectory: URL? = nil, defaults: UserDefaults = .standard) {
         self.inMemory = inMemory
+        self.defaults = defaults
         container = NSPersistentCloudKitContainer(name: "XWaste",
                                                   managedObjectModel: Self.managedObjectModel)
 
@@ -54,8 +59,8 @@ final class PersistenceController: ObservableObject {
             // The store files keep their pre-rename (NoMoreWaste) filenames:
             // the model name default would be XWaste.sqlite, which existing
             // installs don't have — switching would strand their local data.
-            privateDescription.url = privateDescription.url!.deletingLastPathComponent()
-                .appendingPathComponent("NoMoreWaste.sqlite")
+            let directory = storeDirectory ?? privateDescription.url!.deletingLastPathComponent()
+            privateDescription.url = directory.appendingPathComponent("NoMoreWaste.sqlite")
             // History tracking and remote-change notifications must be on from
             // the first release; retrofitting them after data exists is painful.
             privateDescription.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
@@ -64,7 +69,7 @@ final class PersistenceController: ObservableObject {
                 containerIdentifier: Self.cloudKitContainerIdentifier
             )
             privateOptions.databaseScope = .private
-            privateDescription.cloudKitContainerOptions = privateOptions
+            privateDescription.cloudKitContainerOptions = storeDirectory == nil ? privateOptions : nil
 
             // Second store at .shared scope in its own SQLite file, so accepted
             // households mirror alongside — never into — the private data.
@@ -79,7 +84,7 @@ final class PersistenceController: ObservableObject {
                 containerIdentifier: Self.cloudKitContainerIdentifier
             )
             sharedOptions.databaseScope = .shared
-            sharedDescription.cloudKitContainerOptions = sharedOptions
+            sharedDescription.cloudKitContainerOptions = storeDirectory == nil ? sharedOptions : nil
             container.persistentStoreDescriptions.append(sharedDescription)
             sharedStoreURL = url
         }
@@ -97,14 +102,19 @@ final class PersistenceController: ObservableObject {
         }
         container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         container.viewContext.automaticallyMergesChangesFromParent = true
-        if !inMemory, UserDefaults.standard.bool(forKey: Self.autoCreatedKey) {
+        if !inMemory, defaults.bool(forKey: Self.autoCreatedKey) {
             activeHouseholdWasAutoCreated = true
         }
         activeHousehold = resolveActiveHousehold()
+        observeForDeletion()
         // A previously-provisional choice may be resolvable already, or only
         // once the next import lands.
         adoptSyncedHouseholdIfPresent()
         observeForAdoption()
+        // Still waiting for a shared household when the app was last quit.
+        if !inMemory, defaults.bool(forKey: Self.pendingShareJoinKey) {
+            activateSharedHouseholdWhenAvailable()
+        }
     }
 
     /// In-memory variant for SwiftUI previews, seeded with a few items.
@@ -140,6 +150,7 @@ final class PersistenceController: ObservableObject {
     private(set) var activeHouseholdWasAutoCreated = false
 
     private var householdAdoptionObserver: (any NSObjectProtocol)?
+    private var householdDeletionObserver: (any NSObjectProtocol)?
 
     func activate(_ household: Household) {
         activeHousehold = household
@@ -150,30 +161,59 @@ final class PersistenceController: ObservableObject {
 
     /// Back to the personal (private-store) household after leaving a shared one.
     func activatePersonalHousehold() {
+        // A join still waiting for its import must not pull the user back in.
+        stopObservingForSharedHousehold()
+        persistPendingShareJoin(false)
+
         let request = Household.fetchRequest()
         request.sortDescriptors = [NSSortDescriptor(key: "createdAt", ascending: true)]
         let households = (try? container.viewContext.fetch(request)) ?? []
         if let personal = households.first(where: { $0.objectID.persistentStore !== sharedPersistentStore }) {
             activate(personal)
+            return
         }
+        // Adoption can delete an invitee's empty provisional household, leaving
+        // nothing to go back to. Not provisional: that could re-adopt the
+        // household just left, which lingers in the local mirror.
+        let household = makeHousehold()
+        if let privatePersistentStore {
+            container.viewContext.assign(household, to: privatePersistentStore)
+        }
+        try? container.viewContext.save()
+        activate(household)
     }
 
     // MARK: - Invitation acceptance
 
+    /// Why the last invitation could not be accepted; cleared when its banner is dismissed.
+    @Published var joinError: String?
+
     private var remoteChangeObserver: (any NSObjectProtocol)?
 
-    /// Called from the scene delegate when the user opens an invitation.
+    /// Called from the app and scene delegates when the user opens an invitation.
     func acceptShareInvitation(_ metadata: CKShare.Metadata) {
         guard let sharedStore = sharedPersistentStore else { return }
         container.acceptShareInvitations(from: [metadata], into: sharedStore) { _, error in
             if let error {
                 print("Share acceptance failed: \(error)")
+                // Short: the banner showing it has two lines.
+                let message = "Couldn’t join: \(error.localizedDescription)"
+                Task { @MainActor in
+                    PersistenceController.shared.joinError = message
+                }
                 return
             }
             Task { @MainActor in
-                PersistenceController.shared.activateSharedHouseholdWhenAvailable()
+                PersistenceController.shared.awaitSharedHousehold()
             }
         }
+    }
+
+    /// Remembers that a shared household is due, then waits for it: after an
+    /// invitation is accepted, or after the active shared one goes missing.
+    func awaitSharedHousehold() {
+        persistPendingShareJoin(true)
+        activateSharedHouseholdWhenAvailable()
     }
 
     /// The shared household arrives with the first import after acceptance;
@@ -183,16 +223,31 @@ final class PersistenceController: ObservableObject {
         guard !activateSharedHouseholdIfPresent(), remoteChangeObserver == nil else { return }
         remoteChangeObserver = NotificationCenter.default.addObserver(
             forName: .NSPersistentStoreRemoteChange, object: nil, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            // Never `.shared` here: this is also set up from inside `init`.
+            let controller = self
             Task { @MainActor in
-                let controller = PersistenceController.shared
-                if controller.activateSharedHouseholdIfPresent(),
-                   let observer = controller.remoteChangeObserver {
-                    NotificationCenter.default.removeObserver(observer)
-                    controller.remoteChangeObserver = nil
+                if controller?.activateSharedHouseholdIfPresent() == true {
+                    controller?.stopObservingForSharedHousehold()
                 }
             }
         }
+    }
+
+    private func stopObservingForSharedHousehold() {
+        if let remoteChangeObserver {
+            NotificationCenter.default.removeObserver(remoteChangeObserver)
+            self.remoteChangeObserver = nil
+        }
+    }
+
+    /// Set while a shared household is due: accepted but not imported yet, or
+    /// gone missing and possibly coming back. It has to survive a quit, as the
+    /// persisted personal household would otherwise win every later launch.
+    /// Cleared once a shared household is activated, or on leaving.
+    private func persistPendingShareJoin(_ pending: Bool) {
+        guard !inMemory else { return }
+        defaults.set(pending, forKey: Self.pendingShareJoinKey)
     }
 
     @discardableResult
@@ -204,6 +259,7 @@ final class PersistenceController: ObservableObject {
             return false
         }
         activate(shared)
+        persistPendingShareJoin(false)
         return true
     }
 
@@ -213,6 +269,9 @@ final class PersistenceController: ObservableObject {
     /// actually owns the items sits unreferenced in the same store.
     @discardableResult
     func adoptSyncedHouseholdIfPresent() -> Bool {
+        // The same import can deliver another household and remove ours, and
+        // the two observers run in no guaranteed order.
+        restoreActiveHouseholdIfDeleted()
         guard activeHouseholdWasAutoCreated, let current = activeHousehold else { return false }
         let context = container.viewContext
         let request = Household.fetchRequest()
@@ -223,7 +282,7 @@ final class PersistenceController: ObservableObject {
         // Only abandon our own household if nothing was added to it in the
         // meantime; a user who added items before the first import finished
         // keeps them rather than having them stranded.
-        guard itemCount(for: current, in: context) == 0 else { return false }
+        guard isEmpty(current, in: context) else { return false }
 
         activate(adopted)
         context.delete(current)
@@ -232,10 +291,58 @@ final class PersistenceController: ObservableObject {
         return true
     }
 
-    private func itemCount(for household: Household, in context: NSManagedObjectContext) -> Int {
-        let request = GroceryItem.fetchRequest()
-        request.predicate = NSPredicate(format: "household == %@", household)
-        return (try? context.count(for: request)) ?? 0
+    /// Deleting a household cascades to everything in it, so any content at
+    /// all keeps it. A failed count reads as content.
+    private func isEmpty(_ household: Household, in context: NSManagedObjectContext) -> Bool {
+        let predicate = NSPredicate(format: "household == %@", household)
+        let items = GroceryItem.fetchRequest()
+        items.predicate = predicate
+        let recipes = Recipe.fetchRequest()
+        recipes.predicate = predicate
+        return (try? context.count(for: items)) == 0 && (try? context.count(for: recipes)) == 0
+    }
+
+    // MARK: - Losing the active household
+
+    /// The owner stopping sharing, or iCloud data being purged on sign-out,
+    /// removes the active household while the app is running. Without this,
+    /// views and adds keep acting on a dead object until relaunch.
+    @discardableResult
+    func restoreActiveHouseholdIfDeleted() -> Bool {
+        guard let current = activeHousehold else { return false }
+        if current.managedObjectContext != nil && !current.isDeleted {
+            // An import can remove the row before the view context hears of it.
+            let request = Household.fetchRequest()
+            request.predicate = NSPredicate(format: "SELF == %@", current)
+            // A fetch error is not evidence of deletion.
+            guard (try? container.viewContext.count(for: request)) == 0 else { return false }
+        }
+        // A lost shared household may only be gone for now (iCloud signed out,
+        // or purged ahead of a re-import), and there is no picker to get back.
+        let lostShared = sharedPersistentStore != nil
+            && current.objectID.persistentStore === sharedPersistentStore
+        // Resolution only ever sets this, so clear it first. It stays set if a
+        // household has to be created, so a later import can replace it.
+        activeHouseholdWasAutoCreated = false
+        persistAutoCreatedFlag()
+        activeHousehold = resolveActiveHousehold()
+        observeForAdoption()
+        // Only one household is shared at a time, so whichever shared one
+        // shows up next is the right one.
+        if lostShared {
+            awaitSharedHousehold()
+        }
+        return true
+    }
+
+    private func observeForDeletion() {
+        guard !inMemory else { return }
+        householdDeletionObserver = NotificationCenter.default.addObserver(
+            forName: .NSPersistentStoreRemoteChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            let controller = self
+            Task { @MainActor in controller?.restoreActiveHouseholdIfDeleted() }
+        }
     }
 
     private func observeForAdoption() {
@@ -264,7 +371,8 @@ final class PersistenceController: ObservableObject {
         request.sortDescriptors = [NSSortDescriptor(key: "createdAt", ascending: true)]
         let households = (try? context.fetch(request)) ?? []
 
-        if let persistedID = UserDefaults.standard.string(forKey: Self.activeHouseholdIDKey),
+        if !inMemory,
+           let persistedID = defaults.string(forKey: Self.activeHouseholdIDKey),
            let persisted = households.first(where: { $0.id?.uuidString == persistedID }) {
             return persisted
         }
@@ -278,9 +386,9 @@ final class PersistenceController: ObservableObject {
             return personal
         }
 
-        let household = Household(context: context)
-        household.id = UUID()
-        household.createdAt = Date()
+        // No explicit store needed: Core Data files new objects in the first
+        // store that can hold them, and the private one is loaded first.
+        let household = makeHousehold()
         try? context.save()
         activeHouseholdWasAutoCreated = true
         persistAutoCreatedFlag()
@@ -288,16 +396,23 @@ final class PersistenceController: ObservableObject {
         return household
     }
 
+    private func makeHousehold() -> Household {
+        let household = Household(context: container.viewContext)
+        household.id = UUID()
+        household.createdAt = Date()
+        return household
+    }
+
     private func persistActiveHouseholdID(_ household: Household) {
         guard !inMemory else { return }
-        UserDefaults.standard.set(household.id?.uuidString, forKey: Self.activeHouseholdIDKey)
+        defaults.set(household.id?.uuidString, forKey: Self.activeHouseholdIDKey)
     }
 
     /// The provisional flag has to survive relaunches: the first import can
     /// easily land after the app has been quit and reopened.
     private func persistAutoCreatedFlag() {
         guard !inMemory else { return }
-        UserDefaults.standard.set(activeHouseholdWasAutoCreated, forKey: Self.autoCreatedKey)
+        defaults.set(activeHouseholdWasAutoCreated, forKey: Self.autoCreatedKey)
     }
 
     // MARK: - CloudKit schema
