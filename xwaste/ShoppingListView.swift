@@ -156,7 +156,7 @@ struct ShoppingListView: View {
         banner = newBanner
         bannerDismissTask?.cancel()
         bannerDismissTask = Task {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: LaunchSupport.confirmationDuration)
             guard !Task.isCancelled else { return }
             banner = nil
         }
